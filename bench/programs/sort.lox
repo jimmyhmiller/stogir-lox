@@ -1,0 +1,36 @@
+// A linked list of random numbers, merge sorted.
+class Node { init(value, next) { this.value = value; this.next = next; } }
+var seed = 42;
+fun random() {
+  seed = seed * 3877 + 29573;
+  // The remainder: Lox has no other way.
+  var q = seed / 139968; var low = 0; var bit = 4096;
+  while (bit >= 1) { if (low + bit <= q) low = low + bit; bit = bit / 2; }
+  seed = seed - low * 139968;
+  return seed;
+}
+fun merge(a, b) {
+  var head = Node(0, nil); var last = head;
+  while (a != nil and b != nil) {
+    if (a.value <= b.value) { last.next = a; a = a.next; } else { last.next = b; b = b.next; }
+    last = last.next;
+  }
+  if (a != nil) last.next = a; else last.next = b;
+  return head.next;
+}
+fun sort(list) {
+  if (list == nil or list.next == nil) return list;
+  var slow = list; var fast = list.next;
+  while (fast != nil and fast.next != nil) { slow = slow.next; fast = fast.next.next; }
+  var second = slow.next; slow.next = nil;
+  return merge(sort(list), sort(second));
+}
+var check = 0;
+for (var round = 0; round < 10; round = round + 1) {
+  var list = nil;
+  for (var i = 0; i < 20000; i = i + 1) list = Node(random(), list);
+  list = sort(list);
+  var i = 1;
+  while (list != nil) { check = check + list.value * i; i = i + 1; list = list.next; }
+}
+print check;

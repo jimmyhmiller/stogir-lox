@@ -1,0 +1,9 @@
+// Words put together and compared: all of it in the runtime.
+fun repeat(s, n) { var r = ""; for (var i = 0; i < n; i = i + 1) r = r + s; return r; }
+var same = 0; var last = "";
+for (var i = 0; i < 20000; i = i + 1) {
+  var a = repeat("ab", 20); var b = repeat("ab", 19) + "ab";
+  if (a == b) same = same + 1;
+  if (a != last) { last = a; same = same + 1000000; }
+}
+print same;

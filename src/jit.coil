@@ -294,6 +294,12 @@
       (states/described! states (cast u32 (- (len (.sites (.maps b))) 1)) from)
       (free! (mut shown))
       r)))
+;;; On in other code of the function, which this only waits for: no activation is this frame's.
+(defn over! [(b (ptr Build)) (to u32) (args (slice u32))] (-> void)
+  (let [states (field (.version b) states) r (call! b (cir/none) to args [])]
+    (cir-maps/site! (.maps b) r)
+    (states/described! states (cast u32 (- (len (.sites (.maps b))) 1)) (len (.activations states)))
+    (cir/ret1! (.f b) r)))
 (defn runtime! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (args (slice u32))] (-> u32)
   (mapped! b s (* 2 pc) symbol (cir/none) args false))
 ;;; First code goes on from before instruction `pc`.
@@ -866,9 +872,9 @@
         (when (not start) (push! (mut args) (.base s)))
         (for [k (range 0 height)] (push! (mut args) (if (and (not start) (>= (kept-at s k) 0)) (const! b NIL_VAL) (word! b (if start (get (.vals s) k) (read! b s k))))))
         (if start
-            (cir/ret1! f (mapped! b s 1 (cir/none) to (slice args) false))
+            (over! b to (slice args))
             (do (for [k (range 0 (len args))] (store-to! b words (get args k) (* 8 k) ANY))
-                (cir/ret1! f (mapped! b s place (cir/none) to [words] false))))
+                (over! b to [words])))
         (free! (mut args))
         (at! b on)))))
 

@@ -1,0 +1,21 @@
+// All ways to put queens on a board, those placed in a linked list.
+class Queen {
+  init(row, column, next) { this.row = row; this.column = column; this.next = next; }
+  hits(row, column) {
+    var d = row - this.row;
+    return this.column == column or this.column - column == d or column - this.column == d;
+  }
+}
+class Board {
+  init(size) { this.size = size; this.found = 0; }
+  free(queens, row, column) {
+    while (queens != nil) { if (queens.hits(row, column)) return false; queens = queens.next; }
+    return true;
+  }
+  place(row, queens) {
+    if (row == this.size) { this.found = this.found + 1; return; }
+    for (var c = 0; c < this.size; c = c + 1)
+      if (this.free(queens, row, c)) this.place(row + 1, Queen(row, c, queens));
+  }
+}
+var board = Board(9); board.place(0, nil); print board.found;

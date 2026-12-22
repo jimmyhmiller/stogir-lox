@@ -1,0 +1,13 @@
+// Functions that make functions, and variables they share.
+fun counter(step) { var n = 0; fun next() { n = n + step; return n; } return next; }
+fun compose(f, g) { fun both(x) { return f(g(x)); } return both; }
+fun add(k) { fun it(x) { return x + k; } return it; }
+fun half(x) { return x / 2; }
+var one = counter(1); var three = counter(3);
+var f = compose(add(1), compose(half, add(2)));
+var sum = 0;
+for (var i = 0; i < 2000000; i = i + 1) { sum = sum + f(one()) - three() / 6; }
+print sum;
+var made = 0;
+for (var i = 0; i < 400000; i = i + 1) { var c = counter(i); c(); made = made + c(); }
+print made;
