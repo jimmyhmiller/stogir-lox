@@ -1,0 +1,321 @@
+;;; What compiled Lox calls: whatever may make an object, fail or be anything but usual. And
+;;; what was seen at each instruction, which such calls note for the next, better compile.
+;;;
+;;; A function here that is given a `record` is called through a door (jit/code.coil): the
+;;; frames of compiled code are found from there, by the collector and for a stack trace.
+(module lox.runtime)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+(import "lox.lox" :use *)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.stack" :as stack)
+(import "native-backend.jit.states" :as states)
+(import "native-backend.jit.tier" :as tier)
+
+;;; ---- what is known of a function ----------------------------------------------------------
+;;; What was seen at an instruction:
+;;;   a field       a shape, and the field's place (`BOUND` if it was a method); then another pair
+;;;   a new value   a shape, and the one after it; then another pair
+;;;   a method      a shape, and the closure called; then another pair
+;;;   super         the class, and the closure
+;;;   a call        the function or class, and what kind that is; the closure if it was always
+;;;                 the same one, and a class's initializer
+;;;   a branch      how often it was taken, and how often not
+;;;   a sum         `a` is 1 if something that is no number went in
+;;; `many` is set where there was more than there is room for. `left` counts how often better code
+;;; was left there.
+(defstruct Site [(a u64) (b u64) (c u64) (d u64) (many i64) (left i64)])
+(const BOUND 0xffffffff)
+(const FIELD 0)          ; of a method: what was called is no method, but a field's value
+(const CLOSURE 1)
+(const CLASS 2)
+(const OTHER 3)
+
+;;; What does not change of a function once it is compiled to bytecode.
+(defstruct Info
+  [(function (ptr ObjFunction)) (size i64)
+   (heights (ptr i32))    ; before each instruction, how much is on the stack; -1 if it is never reached
+   (begins (ptr u8))      ; whether something jumps there
+   (kept (ptr i32))       ; of each place on the stack, which of those in memory it is, as a closure
+   (keeps i64)            ;   captures it, or -1; and how many are
+   (most i64)             ; how much is on the stack at most
+   (cells (ptr (ptr Cell)))  ; of each constant that names a global, the global
+   (sites (ptr Site))])      ; by where the instruction is
+
+(def all-tiers (var-static (ptr tier/Tiers) (p/cast (ptr tier/Tiers) 0)))
+(def frames (var-static (ptr stack/Stack) (p/cast (ptr stack/Stack) 0)))
+;;; Where compiled code called the runtime; 0 while none runs.
+(def called-from (var-static u64 0))
+;;; Objects that sites and code name.
+(def held (var-static (ptr (ArrayList u64)) (p/cast (ptr (ArrayList u64)) 0)))
+;;; Beside what `resolve` gives back: who is called with it as `this`, or what the call gave if nobody has to be.
+(def receiver (var-static i64 0))
+(def result (var-static i64 0))
+
+(defn word [(o (ptr i8))] (-> u64) (p/cast u64 o))
+(defn value-of [T] [(o (ptr T))] (-> i64) (VObj (p/cast (ptr Obj) o)))
+(defn closure-of [(v i64)] (-> (ptr ObjClosure)) (p/cast (ptr ObjClosure) (as-obj v)))
+(defn info-of [(f (ptr ObjFunction))] (-> (ptr Info)) (p/cast (ptr Info) (.info f)))
+(defn tiered [(f (ptr ObjFunction))] (-> (ptr tier/Function)) (p/cast (ptr tier/Function) (.tiered f)))
+
+(defn operands [(op i64)] (-> i64)
+  (cond (or (= op OP_CONSTANT) (or (= op OP_GET_LOCAL) (= op OP_SET_LOCAL))) 1
+        (or (= op OP_GET_GLOBAL) (or (= op OP_DEFINE_GLOBAL) (= op OP_SET_GLOBAL))) 1
+        (or (= op OP_GET_UPVALUE) (= op OP_SET_UPVALUE)) 1
+        (or (= op OP_GET_PROPERTY) (or (= op OP_SET_PROPERTY) (= op OP_GET_SUPER))) 1
+        (or (= op OP_JUMP) (or (= op OP_JUMP_IF_FALSE) (= op OP_LOOP))) 2
+        (= op OP_CALL) 1
+        (or (= op OP_INVOKE) (= op OP_SUPER_INVOKE)) 2
+        (or (= op OP_CLASS) (= op OP_METHOD)) 1
+        :else 0))
+(defn code-at [(f (ptr ObjFunction)) (pc i64)] (-> i64) (cast i64 (load (index (.code (.chunk f)) pc))))
+(defn constant-at [(f (ptr ObjFunction)) (k i64)] (-> i64) (load (index (.values (.constants (.chunk f))) k)))
+(defn next-pc [(f (ptr ObjFunction)) (pc i64)] (-> i64)
+  (if (= (code-at f pc) OP_CLOSURE)
+      (+ (+ pc 2) (* 2 (.upvalue-count (p/cast (ptr ObjFunction) (as-obj (constant-at f (code-at f (+ pc 1))))))))
+      (+ (+ pc 1) (operands (code-at f pc)))))
+
+;;; ---- errors ----------------------------------------------------------------------------------
+;;; A place in a function is twice an instruction, or one more after a call (jit.coil).
+(defn trace-line [(f (ptr ObjFunction)) (place i64)] (-> void)
+  (w-cstr 2 c"[line ")
+  (w-int 2 (load (index (.lines (.chunk f)) (- (next-pc f (/ place 2)) 1))))
+  (w-cstr 2 c"] in ")
+  (if (= (p/cast i64 (.name f)) 0)
+      (w-cstr 2 c"script\n")
+      (do (w-bytes 2 (.chars (.name f)) (.length (.name f)))
+          (w-cstr 2 c"()\n")))
+  (do))
+
+;;; What the program did wrong was said: where it was, and the end.
+(defn give-up! [(record u64)] (-> void)
+  (w-cstr 2 c"\n")
+  (let [(mut w) (stack/walk (field (get all-tiers) codes) (get frames) record)]
+    (while (stack/next! (mut w))
+      (let [c (.code w)
+            v (p/cast (ptr tier/Version) c)
+            site (code/site-of c (.frame w))
+            deep (if (< (.waiting w) 0) (states/depth-of (field v states) site) (.waiting w))]
+        (for [k (range 0 deep)]
+          (let [a (states/activation (field v states) site (- (- deep 1) k))]
+            (trace-line (p/cast (ptr ObjFunction) (.function a)) (.place a)))))))
+  (exit (: 70 i32)))
+(defn fail! [(record u64) (message (ptr i8))] (-> void) (w-cstr 2 message) (give-up! record))
+(defn fail-name! [(record u64) (before (ptr i8)) (name (ptr ObjString))] (-> void)
+  (w-cstr 2 before)
+  (w-bytes 2 (.chars name) (.length name))
+  (w-cstr 2 c"'.")
+  (give-up! record))
+(defn fail-count! [(record u64) (wanted i64) (given i64)] (-> void)
+  (w-cstr 2 c"Expected ")
+  (w-int 2 wanted)
+  (w-cstr 2 c" arguments but got ")
+  (w-int 2 given)
+  (w-cstr 2 c".")
+  (give-up! record))
+
+;;; ---- the collector ------------------------------------------------------------------------------
+;;; Of frames and sites. Every tracked word is a value; nothing moves.
+(defn mark! :cc (cc/NativeCc::C) [] (-> void)
+  (for [o (load (get held))] (mark-object (p/cast (ptr Obj) o)))
+  (when (!= (get called-from) 0)
+    (let [(mut w) (stack/walk (field (get all-tiers) codes) (get frames) (get called-from))]
+      (while (stack/next! (mut w))
+        (let [c (.code w) site (code/site-of c (.frame w))]
+          (tier/seen! (p/cast (ptr tier/Version) c))
+          (for [i (range (cast i64 (.root site)) (cast i64 (+ (.root site) (.roots site))))]
+            (mark-value (p/cast i64 (p/load (code/word-at (.base (.frame w)) (cast i64 (.offset (get (.roots (.table c)) i)))))))))))
+    (tier/release! (get all-tiers))))
+
+(defn hold! [(o u64)] (-> void) (when (!= o 0) (push! (get held) o)))
+
+;;; ---- what was seen --------------------------------------------------------------------------------
+;;; Says that `a` came with `b`; `object` is what either of them lives as long as.
+(defn note! [(s (ptr Site)) (a u64) (b u64) (object u64)] (-> void)
+  (cond (= (.a s) 0) (do (hold! object) (set! (.b s) b) (set! (.a s) a))
+        (and (= (.a s) a) (= (.b s) b)) (do)
+        (and (= (.c s) 0) (!= (.a s) a)) (do (hold! object) (set! (.d s) b) (set! (.c s) a))
+        (and (= (.c s) a) (= (.d s) b)) (do)
+        :else (set! (.many s) 1)))
+(defn note-shape! [(s (ptr Site)) (shape (ptr Shape)) (b u64)] (-> void)
+  (note! s (p/cast u64 shape) b (p/cast u64 (.klass shape))))
+
+;;; ---- calls ------------------------------------------------------------------------------------------
+;;; `closure` can be called with so many arguments from a function that is `depth` deep.
+(defn callable! [(record u64) (closure (ptr ObjClosure)) (count i64) (depth i64)] (-> u64)
+  (let [f (.function closure)]
+    (when (!= (.arity f) count) (fail-count! record (.arity f) count))
+    (when (>= depth FRAMES_MAX) (fail! record c"Stack overflow."))
+    (ready-function! f)
+    (p/cast u64 (value-of closure))))
+;;; Set by jit.coil: a function's Info and its Function are made when it is first called.
+(def prepare (var-static (fnptr (cc/NativeCc::C) [(ptr ObjFunction)] void) (p/cast (fnptr (cc/NativeCc::C) [(ptr ObjFunction)] void) (p/cast (ptr i8) 0))))
+(defn ready-function! [(f (ptr ObjFunction))] (-> void)
+  (when (= (.tiered f) 0) (let [make (get prepare)] (make f)))
+  (when (= (.entry (tiered f)) 0) (do (tier/ready! (get all-tiers) (tiered f)) (do))))
+
+(defn initializer [(klass (ptr ObjClass))] (-> i64)
+  (let [(mut v) (zeroed i64)] (if (table-get (field klass methods) (.init-string (vm)) (mut v)) v 0)))
+(defn note-call! [(s (ptr Site)) (what u64) (kind u64) (closure u64) (init u64)] (-> void)
+  (cond (= (p/cast u64 s) 0) (do)
+        (= (.a s) 0)
+          (do (hold! what)
+              (when (!= closure 0) (hold! (p/cast u64 (as-obj (p/cast i64 closure)))))
+              (set! (.b s) kind)
+              (set! (.c s) closure)
+              (set! (.d s) init)
+              (set! (.a s) what))
+        (!= (.a s) what) (set! (.many s) 1)
+        (!= (.c s) closure) (set! (.c s) 0)))
+
+;;; Whom to call for `callee`, with `receiver`; or 0 if it is done, and gave `result`.
+(defn resolve [(record u64) (callee i64) (count i64) (depth i64) (s (ptr Site)) (arguments (ptr i64))] (-> u64)
+  (let [kind (if (is-obj callee) (obj-kind callee) -1)]
+    (set receiver callee)
+    (cond
+      (= kind OBJ_CLOSURE)
+        (do (note-call! s (p/cast u64 (.function (closure-of callee))) CLOSURE (p/cast u64 callee) 0)
+            (callable! record (closure-of callee) count depth))
+      (= kind OBJ_CLASS)
+        (let [klass (p/cast (ptr ObjClass) (as-obj callee))
+              init (initializer klass)]
+          (when (and (= init 0) (!= count 0)) (fail-count! record 0 count))
+          (note-call! s (p/cast u64 klass) CLASS 0 (p/cast u64 init))
+          (when (!= init 0) (do (callable! record (closure-of init) count depth) (do)))
+          (let [made (value-of (new-instance klass))]
+            (set receiver made)
+            (set result made)
+            (p/cast u64 init)))
+      (= kind OBJ_BOUND_METHOD)
+        (let [bound (p/cast (ptr ObjBoundMethod) (as-obj callee))]
+          ; Another each time, most likely: the method says no more than that.
+          (note-call! s (p/cast u64 (.method bound)) OTHER 0 0)
+          (set receiver (.receiver bound))
+          (callable! record (.method bound) count depth))
+      (= kind OBJ_NATIVE)
+        (let [native (.function (p/cast (ptr ObjNative) (as-obj callee)))]
+          (note-call! s (p/cast u64 (as-obj callee)) OTHER 0 0)
+          (set result (native count arguments))
+          (: 0 u64))
+      :else (do (fail! record c"Can only call functions and classes.") (: 0 u64)))))
+
+(defn from! [(record u64)] (-> void) (set called-from record))
+;;; The arguments of these are what compiled code still has in its frame, or gives up: those that
+;;; are used after something was made are on the VM's stack meanwhile.
+(defn rt-call :cc (cc/NativeCc::C) [(record u64) (callee i64) (count i64) (depth i64) (s (ptr Site)) (arguments (ptr i64))] (-> u64)
+  (from! record)
+  (push callee)
+  (let [r (resolve record callee count depth s arguments)] (pop) r))
+
+(defn method-of! [(record u64) (klass (ptr ObjClass)) (name (ptr ObjString))] (-> i64)
+  (let [(mut v) (zeroed i64)]
+    (when (not (table-get (field klass methods) name (mut v))) (fail-name! record c"Undefined property '" name))
+    v))
+(defn rt-invoke :cc (cc/NativeCc::C) [(record u64) (object i64) (name (ptr ObjString)) (count i64) (depth i64) (s (ptr Site)) (arguments (ptr i64))] (-> u64)
+  (from! record)
+  (when (not (instance? object)) (fail! record c"Only instances have methods."))
+  (let [instance (p/cast (ptr ObjInstance) (as-obj object))
+        shape (.shape instance)
+        place (field-place shape name)]
+    (if (>= place 0)
+        (let [callee (load (index (.values instance) place))]
+          (note-shape! s shape FIELD)
+          (push callee)
+          (let [r (resolve record callee count depth (p/cast (ptr Site) 0) arguments)] (pop) r))
+        (let [method (method-of! record (.klass shape) name)
+              r (callable! record (closure-of method) count depth)]
+          (note-shape! s shape (p/cast u64 method))
+          (set receiver object)
+          r))))
+(defn rt-super-invoke :cc (cc/NativeCc::C) [(record u64) (superclass i64) (name (ptr ObjString)) (count i64) (depth i64) (s (ptr Site))] (-> u64)
+  (from! record)
+  (let [klass (p/cast (ptr ObjClass) (as-obj superclass))
+        method (method-of! record klass name)]
+    (note! s (p/cast u64 superclass) (p/cast u64 method) (p/cast u64 klass))
+    (callable! record (closure-of method) count depth)))
+;;; An instance of a class known to have an initializer, or to need none.
+(defn rt-new :cc (cc/NativeCc::C) [(record u64) (klass (ptr ObjClass))] (-> i64) (from! record) (value-of (new-instance klass)))
+(defn rt-overflow :cc (cc/NativeCc::C) [(record u64)] (-> i64) (fail! record c"Stack overflow.") 0)
+
+;;; ---- everything else ------------------------------------------------------------------------------------
+(defn bind! [(record u64) (object i64) (klass (ptr ObjClass)) (name (ptr ObjString))] (-> i64)
+  (let [method (method-of! record klass name)]
+    (push object)
+    (let [r (value-of (new-bound-method object (closure-of method)))] (pop) r)))
+(defn rt-get :cc (cc/NativeCc::C) [(record u64) (object i64) (name (ptr ObjString)) (s (ptr Site))] (-> i64)
+  (from! record)
+  (when (not (instance? object)) (fail! record c"Only instances have properties."))
+  (let [instance (p/cast (ptr ObjInstance) (as-obj object))
+        shape (.shape instance)
+        place (field-place shape name)]
+    (if (>= place 0)
+        (do (note-shape! s shape (cast u64 place))
+            (load (index (.values instance) place)))
+        (let [r (bind! record object (.klass shape) name)]
+          (note-shape! s shape BOUND)
+          r))))
+(defn rt-set :cc (cc/NativeCc::C) [(record u64) (object i64) (name (ptr ObjString)) (value i64) (s (ptr Site))] (-> i64)
+  (from! record)
+  (when (not (instance? object)) (fail! record c"Only instances have fields."))
+  (let [instance (p/cast (ptr ObjInstance) (as-obj object))
+        shape (.shape instance)]
+    (push object)
+    (push value)
+    (set-field! instance name value)
+    (note-shape! s shape (p/cast u64 (.shape instance)))
+    (pop)
+    (pop)
+    value))
+(defn rt-get-super :cc (cc/NativeCc::C) [(record u64) (object i64) (superclass i64) (name (ptr ObjString))] (-> i64)
+  (from! record)
+  (bind! record object (p/cast (ptr ObjClass) (as-obj superclass)) name))
+
+(defn rt-add :cc (cc/NativeCc::C) [(record u64) (a i64) (b i64) (s (ptr Site))] (-> i64)
+  (from! record)
+  (set! (.a s) 1)
+  (cond (and (is-string a) (is-string b)) (do (push a) (push b) (concatenate) (pop))
+        :else (do (fail! record c"Operands must be two numbers or two strings.") 0)))
+(defn rt-numbers :cc (cc/NativeCc::C) [(record u64)] (-> i64) (fail! record c"Operands must be numbers.") 0)
+(defn rt-number :cc (cc/NativeCc::C) [(record u64)] (-> i64) (fail! record c"Operand must be a number.") 0)
+(defn rt-undefined :cc (cc/NativeCc::C) [(record u64) (name (ptr ObjString))] (-> i64) (fail-name! record c"Undefined variable '" name) 0)
+
+;;; `captures` says of each variable whether it is one of the function that makes the closure, whose
+;;; variables in memory are at `base`, or one that `outer` captured itself.
+(defn rt-closure :cc (cc/NativeCc::C) [(record u64) (function (ptr ObjFunction)) (captures (ptr u8)) (outer i64) (base (ptr i64)) (kept (ptr i32))] (-> i64)
+  (from! record)
+  (let [closure (new-closure function)]
+    (push (value-of closure))
+    (for [i (range 0 (.upvalue-count function))]
+      (let [which (cast i64 (load (index captures (+ (* 2 i) 1))))]
+        (set! (index (.upvalues closure) i)
+              (if (!= (load (index captures (* 2 i))) (: 0 u8))
+                  (capture-upvalue (index base (cast i64 (load (index kept which)))))
+                  (load (index (.upvalues (closure-of outer)) which))))))
+    (pop)))
+(defn rt-class :cc (cc/NativeCc::C) [(record u64) (name (ptr ObjString))] (-> i64) (from! record) (value-of (new-class name)))
+(defn rt-inherit :cc (cc/NativeCc::C) [(record u64) (superclass i64) (subclass i64)] (-> i64)
+  (from! record)
+  (when (not (is-obj-kind superclass OBJ_CLASS)) (fail! record c"Superclass must be a class."))
+  (push superclass)
+  (push subclass)
+  (table-add-all (field (p/cast (ptr ObjClass) (as-obj superclass)) methods) (field (p/cast (ptr ObjClass) (as-obj subclass)) methods))
+  (pop)
+  (pop))
+(defn rt-method :cc (cc/NativeCc::C) [(record u64) (klass i64) (name (ptr ObjString)) (method i64)] (-> i64)
+  (from! record)
+  (push klass)
+  (push method)
+  (table-set (field (p/cast (ptr ObjClass) (as-obj klass)) methods) name method)
+  (pop)
+  (pop))
+(defn rt-print :cc (cc/NativeCc::C) [(v i64)] (-> i64) (print-value 1 v) (w-cstr 1 c"\n"))
+(defn rt-close :cc (cc/NativeCc::C) [(last (ptr i64))] (-> i64) (close-upvalues last))
+
+(defn rt-used :cc (cc/NativeCc::C) [(f (ptr tier/Function)) (place i64)] (-> u64) (tier/used! (get all-tiers) f place))
+(defn function-of :cc (cc/NativeCc::C) [(_ u64) (f u64)] (-> (ptr tier/Function)) (tiered (p/cast (ptr ObjFunction) f)))
+(defn rt-leave :cc (cc/NativeCc::C) [(record u64) (s (ptr Site))] (-> u64)
+  (set! (.left s) (+ (.left s) 1))
+  (tier/leave! (get all-tiers) (get frames) record (fnptr-of function-of)))

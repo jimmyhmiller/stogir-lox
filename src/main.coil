@@ -1,0 +1,46 @@
+;;; lox FILE: runs a Lox program, compiled as it runs. What it prints and how it ends is clox's.
+;;;
+;;; For looking into it: LOX_USES says how much use is worth better code, LOX_WAIT makes that while the
+;;; program waits, LOX_SHOW writes what is compiled, LOX_COUNTS how much was, and CLOX_GC_STRESS
+;;; collects whenever anything is made.
+(module lox.main)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "lox.lox" :use *)
+(import "lox.runtime" :use *)
+(import "lox.jit" :as jit)
+(import "native-backend.jit.stack" :as stack)
+(import "native-backend.jit.tier" :as tier)
+
+(defn set? [(name (ptr i8))] (-> bool) (!= (p/cast i64 (getenv name)) 0))
+(defn number-from [(name (ptr i8)) (otherwise i64)] (-> i64)
+  (if (set? name)
+      (match (parse-int (str/from-cstr (getenv name))) (Some [n] n) (None [] otherwise))
+      otherwise))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (when (!= (cast i64 argc) 2) (do (w-cstr 2 c"Usage: lox [path]\n") (exit (: 64 i32))))
+  (let [(mut objects) (ArrayList::new [u64] (malloc-allocator))
+        (mut on) (stack/stack)]
+    (set held (mut objects))
+    (set frames (mut on))
+    (set! (gc-stress-cell) (if (set? c"CLOX_GC_STRESS") 1 0))
+    (init-vm)
+    (let [script (compile (read-file (load (index argv 1))))]
+      (when (= (p/cast i64 script) 0) (exit (: 65 i32)))
+      (set! (.script (vm)) script)
+      (jit/start! (number-from c"LOX_USES" 300) (not (set? c"LOX_WAIT")))
+      (set jit/shown (set? c"LOX_SHOW"))
+      (let [closure (value-of (new-closure script))]
+        (push closure)
+        (ready-function! script)
+        (pop)
+        (let [go (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64] i64) (p/cast (ptr i8) (.entry (tiered script))))]
+          (go closure 1 closure)))
+      (when (set? c"LOX_COUNTS")
+        (let [t (get all-tiers)]
+          (eprintln "{} better versions, entered by asking {} times, left {} times, {} given up" (.made t) (.entered t) (.exits t) (.abandoned t))))
+      0)))
