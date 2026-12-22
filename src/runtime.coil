@@ -18,9 +18,9 @@
 
 ;;; ---- what is known of a function ----------------------------------------------------------
 ;;; What was seen at an instruction:
-;;;   a field       a shape, and the field's place (`BOUND` if it was a method); then another pair
-;;;   a new value   a shape, and the one after it; then another pair
-;;;   a method      a shape, and the closure called; then another pair
+;;;   a field       a shape, and the field's place (`BOUND` if it was a method); then up to three more pairs
+;;;   a new value   a shape, and the one after it; then up to three more pairs
+;;;   a method      a shape, and the closure called; then up to three more pairs
 ;;;   super         the class, and the closure
 ;;;   a call        the function or class, and what kind that is; the closure if it was always
 ;;;                 the same one, and a class's initializer
@@ -28,7 +28,8 @@
 ;;;   a sum         `a` is 1 if something that is no number went in
 ;;; `many` is set where there was more than there is room for. `left` counts how often better code
 ;;; was left there.
-(defstruct Site [(a u64) (b u64) (c u64) (d u64) (many i64) (left i64)])
+(const PAIRS 4)
+(defstruct Site [(a u64) (b u64) (c u64) (d u64) (more (array u64 4)) (many i64) (left i64)])
 (const BOUND 0xffffffff)
 (const FIELD 0)          ; of a method: what was called is no method, but a field's value
 (const CLOSURE 1)
@@ -134,20 +135,35 @@
 (defn hold! [(o u64)] (-> void) (when (!= o 0) (push! (get held) o)))
 
 ;;; ---- what was seen --------------------------------------------------------------------------------
-;;; The compiler's thread reads a site while the program goes on: `a` says that there is a `b`, and `c`
-;;; that there is a `d`, so they are written last and read first.
-(defn seen-first! [(s (ptr Site)) (a u64)] (-> void) (atomic/store (p/cast (ptr i64) (field s a)) (p/cast i64 a)) (do))
+;;; Of the pairs a site has, `a` and `b` are the first, `c` and `d` the next.
+(defn pair-at [(s (ptr Site)) (i i64)] (-> (ptr i64)) (p/index (p/cast (ptr i64) s) (* 2 i)))
+(defn first-of [(s (ptr Site)) (i i64)] (-> u64) (p/cast u64 (load (pair-at s i))))
+(defn second-of [(s (ptr Site)) (i i64)] (-> u64) (p/cast u64 (load (p/index (pair-at s i) 1))))
+;;; How many there are.
+(defn pairs [(s (ptr Site))] (-> i64)
+  (let [(mut n) 0] (while (and (< n PAIRS) (!= (first-of s n) 0)) (set! n (+ n 1))) n))
+;;; The compiler's thread reads a site while the program goes on: that a pair has its first says that it
+;;; has its second, so that is written last and read first.
+(defn seen-first! [(s (ptr Site)) (a u64)] (-> void) (atomic/store (pair-at s 0) (p/cast i64 a)) (do))
 (defn site-now [(s (ptr Site))] (-> Site)
-  (let [a (p/cast u64 (atomic/read (p/cast (ptr i64) (field s a))))
-        c (p/cast u64 (atomic/read (p/cast (ptr i64) (field s c))))]
-    (Site :a a :b (.b s) :c c :d (.d s) :many (.many s) :left (.left s))))
+  (let [(mut now) (zeroed Site) n (p/cast (ptr Site) (mut now))]
+    (for [i (range 0 PAIRS)]
+      (store! (pair-at n i) (atomic/read (pair-at s i)))
+      (store! (p/index (pair-at n i) 1) (load (p/index (pair-at s i) 1))))
+    (set! (.many n) (.many s))
+    (set! (.left n) (.left s))
+    now))
 ;;; Says that `a` came with `b`; `object` is what either of them lives as long as.
 (defn note! [(s (ptr Site)) (a u64) (b u64) (object u64)] (-> void)
-  (cond (= (.a s) 0) (do (hold! object) (set! (.b s) b) (seen-first! s a))
-        (and (= (.a s) a) (= (.b s) b)) (do)
-        (and (= (.c s) 0) (!= (.a s) a)) (do (hold! object) (set! (.d s) b) (atomic/store (p/cast (ptr i64) (field s c)) (p/cast i64 a)))
-        (and (= (.c s) a) (= (.d s) b)) (do)
-        :else (set! (.many s) 1)))
+  (let [(mut i) 0]
+    (while (and (< i PAIRS) (and (!= (first-of s i) 0) (!= (first-of s i) a))) (set! i (+ i 1)))
+    (cond (= i PAIRS) (set! (.many s) 1)
+          (= (first-of s i) 0)
+            (do (hold! object)
+                (store! (p/index (pair-at s i) 1) (p/cast i64 b))
+                (atomic/store (pair-at s i) (p/cast i64 a))
+                (do))
+          (!= (second-of s i) b) (set! (.many s) 1))))
 (defn note-shape! [(s (ptr Site)) (shape (ptr Shape)) (b u64)] (-> void)
   (note! s (p/cast u64 shape) b (p/cast u64 (.klass shape))))
 

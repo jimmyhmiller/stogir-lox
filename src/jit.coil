@@ -762,6 +762,16 @@
 (defn method! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (below i64) (count i64) (this u32) (closure u64)] (-> Val)
   (enter! b s pc below count (const! b (p/cast i64 closure)) this (.function (closure-of (p/cast i64 closure)))))
 
+;;; On where `this` has the shape of pair `i`; the result is the block for where it has not, or
+;;; none after the last pair: better code is left there.
+(defn case! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (site (ptr Site)) (i i64) (this u32)] (-> u32)
+  (let [is (shape-is b (object-in b this) (first-of site i))]
+    (if (= i (- (pairs site) 1))
+        (do (need! b s pc is) (cir/none))
+        (let [here (block! b) others (block! b)] (if! b is here others) (at! b here) others))))
+(defn methods-only? [(site (ptr Site))] (-> bool)
+  (let [(mut all) true] (for [i (range 0 (pairs site))] (when (= (second-of site i) FIELD) (set! all false))) all))
+
 (defn invoke-op! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (super bool)] (-> void)
   (let [f (.f b)
         count (code-at (.f s) (+ pc 2))
@@ -771,6 +781,7 @@
         below (- (- height count) 1)
         this (word! b (take-at! b s below))
         site (seen-at s pc)
+        all (p/cast (ptr Site) (elem (field s sites) pc))
         noted (address! b (site-at s pc))]
     (for [i (range 0 count)] (do (take-at! b s (+ (+ below 1) i)) (do)))
     (let [r (cond
@@ -778,23 +789,15 @@
                 (do (need! b s pc (compare b cir/P-EQ superclass (const! b (p/cast i64 (.a site)))))
                     (need! b s pc (not-too-deep b s))
                     (method! b s pc below count this (.b site)))
-              (and (.better b) (and (= (.many site) 0) (and (!= (.b site) FIELD) (= (.c site) 0))))
-                (do (need! b s pc (object? b this))
-                    (need! b s pc (shape-is b (object-in b this) (.a site)))
-                    (need! b s pc (not-too-deep b s))
-                    (method! b s pc below count this (.b site)))
-              (and (.better b) (and (= (.many site) 0) (and (!= (.b site) FIELD) (!= (.d site) FIELD))))
-                (let [one (block! b) two (block! b) done (block! b) r (cir/new-var! f cop/T-I64)]
+              (and (.better b) (and (= (.many site) 0) (methods-only? all)))
+                (let [done (block! b) r (cir/new-var! f cop/T-I64)]
                   (need! b s pc (object? b this))
                   (need! b s pc (not-too-deep b s))
-                  (if! b (shape-is b (object-in b this) (.a site)) one two)
-                  (at! b one)
-                  (cir/def-var! f r (word! b (method! b s pc below count this (.b site))))
-                  (br! b done)
-                  (at! b two)
-                  (need! b s pc (shape-is b (object-in b this) (.c site)))
-                  (cir/def-var! f r (word! b (method! b s pc below count this (.d site))))
-                  (br! b done)
+                  (for [i (range 0 (pairs all))]
+                    (let [others (case! b s pc all i this)]
+                      (cir/def-var! f r (word! b (method! b s pc below count this (second-of all i))))
+                      (br! b done)
+                      (when (not (no-value? others)) (at! b others))))
                   (at! b done)
                   (word-val (cir/use-var! f r)))
               :else
@@ -824,25 +827,19 @@
 (defn get-op! [(b (ptr Build)) (s (ptr Scope)) (pc i64)] (-> void)
   (let [f (.f b)
         this (word! b (top! b s 0))
-        site (seen-at s pc)]
+        site (p/cast (ptr Site) (elem (field s sites) pc))]
     (if (or (not (.better b)) (!= (.many site) 0))
         (replace! b s 1 (word-val (ask-field! b s pc this)))
         (do
           (need! b s pc (object? b this))
-          (if (= (.c site) 0)
-              (do (need! b s pc (shape-is b (object-in b this) (.a site)))
-                  (replace! b s 1 (word-val (field-or-method! b s pc this (.b site)))))
-              (let [first (block! b) second (block! b) done (block! b) r (cir/new-var! f cop/T-I64)]
-                (if! b (shape-is b (object-in b this) (.a site)) first second)
-                (at! b first)
-                (cir/def-var! f r (field-or-method! b s pc this (.b site)))
+          (let [done (block! b) r (cir/new-var! f cop/T-I64)]
+            (for [i (range 0 (pairs site))]
+              (let [others (case! b s pc site i this)]
+                (cir/def-var! f r (field-or-method! b s pc this (second-of site i)))
                 (br! b done)
-                (at! b second)
-                (need! b s pc (shape-is b (object-in b this) (.c site)))
-                (cir/def-var! f r (field-or-method! b s pc this (.d site)))
-                (br! b done)
-                (at! b done)
-                (replace! b s 1 (word-val (cir/use-var! f r)))))))))
+                (when (not (no-value? others)) (at! b others))))
+            (at! b done)
+            (replace! b s 1 (word-val (cir/use-var! f r))))))))
 
 (defn ask-set! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (this u32) (value u32)] (-> void)
   (runtime! b s pc (.set (get symbols)) [this (address! b (name-at s pc)) value (address! b (site-at s pc))])
@@ -867,22 +864,16 @@
         x (top! b s 0)
         value (word! b x)
         this (word! b (top! b s 1))
-        site (seen-at s pc)
+        site (p/cast (ptr Site) (elem (field s sites) pc))
         done (block! b)]
     (if (or (not (.better b)) (!= (.many site) 0))
         (do (ask-set! b s pc this value) (br! b done))
         (do
           (need! b s pc (object? b this))
-          (if (= (.c site) 0)
-              (do (need! b s pc (shape-is b (object-in b this) (.a site)))
-                  (set-one! b s pc this value (.a site) (.b site) done))
-              (let [first (block! b) second (block! b)]
-                (if! b (shape-is b (object-in b this) (.a site)) first second)
-                (at! b first)
-                (set-one! b s pc this value (.a site) (.b site) done)
-                (at! b second)
-                (need! b s pc (shape-is b (object-in b this) (.c site)))
-                (set-one! b s pc this value (.c site) (.d site) done)))))
+          (for [i (range 0 (pairs site))]
+            (let [others (case! b s pc site i this)]
+              (set-one! b s pc this value (first-of site i) (second-of site i) done)
+              (when (not (no-value? others)) (at! b others))))))
     (at! b done)
     (replace! b s 2 (Val :kind (.kind x) :v (.v x) :of -1))))
 
