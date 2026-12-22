@@ -467,7 +467,7 @@
     (set! (.doubles s) (ArrayList::new [u32] heap))
     (set! (.vals s) (ArrayList::new [Val] heap))
     (for [pc (range 0 (.size info))]
-      (push! (field s sites) (load (index (.sites info) pc)))
+      (push! (field s sites) (site-now (index (.sites info) pc)))
       (if (and (>= (load (index (.heights info) pc)) (: 0 i32)) (or (= pc start) (!= (load (index (.begins info) pc)) (: 0 u8))))
           (do (push! (field s number) (len (.starts s)))
               (push! (field s starts) pc))

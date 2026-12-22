@@ -8,6 +8,6 @@ class Cell { init(shape, next) { this.shape = shape; this.next = next; } }
 var all = nil;
 for (var i = 0; i < 300; i = i + 1) { all = Cell(Square(i), all); all = Cell(Disc(i), all); all = Cell(Box(i, 2), all); all = Cell(Line(i), all); }
 var sum = 0;
-for (var round = 0; round < 1500; round = round + 1)
+for (var round = 0; round < 9000; round = round + 1)
   for (var at = all; at != nil; at = at.next) sum = sum + at.shape.twice() + at.shape.k;
 print sum;

@@ -11,7 +11,7 @@ fun steps(cr, ci, most) {
   return most;
 }
 var total = 0;
-for (var row = 0; row < 240; row = row + 1)
-  for (var column = 0; column < 320; column = column + 1)
-    total = total + steps(column / 320 * 3.5 - 2.5, row / 240 * 2 - 1, 200);
+for (var row = 0; row < 480; row = row + 1)
+  for (var column = 0; column < 640; column = column + 1)
+    total = total + steps(column / 640 * 3.5 - 2.5, row / 480 * 2 - 1, 200);
 print total;

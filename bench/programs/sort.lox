@@ -26,7 +26,7 @@ fun sort(list) {
   return merge(sort(list), sort(second));
 }
 var check = 0;
-for (var round = 0; round < 10; round = round + 1) {
+for (var round = 0; round < 30; round = round + 1) {
   var list = nil;
   for (var i = 0; i < 20000; i = i + 1) list = Node(random(), list);
   list = sort(list);

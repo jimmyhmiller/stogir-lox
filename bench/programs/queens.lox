@@ -18,4 +18,4 @@ class Board {
       if (this.free(queens, row, c)) this.place(row + 1, Queen(row, c, queens));
   }
 }
-var board = Board(9); board.place(0, nil); print board.found;
+var board = Board(11); board.place(0, nil); print board.found;

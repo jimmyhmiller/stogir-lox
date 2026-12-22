@@ -8,6 +8,7 @@
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
+(import "coil.atomic" :as atomic)
 (import "coil.var" :use [var-static])
 (import "lox.lox" :use *)
 (import "native-backend.jit.code" :as code)
@@ -133,11 +134,18 @@
 (defn hold! [(o u64)] (-> void) (when (!= o 0) (push! (get held) o)))
 
 ;;; ---- what was seen --------------------------------------------------------------------------------
+;;; The compiler's thread reads a site while the program goes on: `a` says that there is a `b`, and `c`
+;;; that there is a `d`, so they are written last and read first.
+(defn seen-first! [(s (ptr Site)) (a u64)] (-> void) (atomic/store (p/cast (ptr i64) (field s a)) (p/cast i64 a)) (do))
+(defn site-now [(s (ptr Site))] (-> Site)
+  (let [a (p/cast u64 (atomic/read (p/cast (ptr i64) (field s a))))
+        c (p/cast u64 (atomic/read (p/cast (ptr i64) (field s c))))]
+    (Site :a a :b (.b s) :c c :d (.d s) :many (.many s) :left (.left s))))
 ;;; Says that `a` came with `b`; `object` is what either of them lives as long as.
 (defn note! [(s (ptr Site)) (a u64) (b u64) (object u64)] (-> void)
-  (cond (= (.a s) 0) (do (hold! object) (set! (.b s) b) (set! (.a s) a))
+  (cond (= (.a s) 0) (do (hold! object) (set! (.b s) b) (seen-first! s a))
         (and (= (.a s) a) (= (.b s) b)) (do)
-        (and (= (.c s) 0) (!= (.a s) a)) (do (hold! object) (set! (.d s) b) (set! (.c s) a))
+        (and (= (.c s) 0) (!= (.a s) a)) (do (hold! object) (set! (.d s) b) (atomic/store (p/cast (ptr i64) (field s c)) (p/cast i64 a)))
         (and (= (.c s) a) (= (.d s) b)) (do)
         :else (set! (.many s) 1)))
 (defn note-shape! [(s (ptr Site)) (shape (ptr Shape)) (b u64)] (-> void)
@@ -167,7 +175,7 @@
               (set! (.b s) kind)
               (set! (.c s) closure)
               (set! (.d s) init)
-              (set! (.a s) what))
+              (seen-first! s what))
         (!= (.a s) what) (set! (.many s) 1)
         (!= (.c s) closure) (set! (.c s) 0)))
 

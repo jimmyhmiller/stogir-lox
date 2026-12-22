@@ -6,8 +6,8 @@ fun half(x) { return x / 2; }
 var one = counter(1); var three = counter(3);
 var f = compose(add(1), compose(half, add(2)));
 var sum = 0;
-for (var i = 0; i < 2000000; i = i + 1) { sum = sum + f(one()) - three() / 6; }
+for (var i = 0; i < 6000000; i = i + 1) { sum = sum + f(one()) - three() / 6; }
 print sum;
 var made = 0;
-for (var i = 0; i < 400000; i = i + 1) { var c = counter(i); c(); made = made + c(); }
+for (var i = 0; i < 1200000; i = i + 1) { var c = counter(i); c(); made = made + c(); }
 print made;

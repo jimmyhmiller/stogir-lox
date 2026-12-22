@@ -34,5 +34,5 @@ fun advance(dt) {
   a = bodies;
   while (a != nil) { a.x = a.x + dt * a.vx; a.y = a.y + dt * a.vy; a.z = a.z + dt * a.vz; a = a.next; }
 }
-for (var i = 0; i < 40000; i = i + 1) advance(0.01);
+for (var i = 0; i < 150000; i = i + 1) advance(0.01);
 for (var b = bodies; b != nil; b = b.next) { print b.x; print b.y; }
