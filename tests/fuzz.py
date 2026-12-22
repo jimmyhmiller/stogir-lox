@@ -96,4 +96,4 @@ def one(seed):
     return (seed,bad,c[0])
 os.makedirs(R+'build/fuzz',exist_ok=True)
 with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(one,range(int(sys.argv[2]),int(sys.argv[3]))))
-print(len(rs),'programs;',sum(x[1]=='skip' for x in rs),'skipped; ended',{k:sum(x[2]==k for x in rs) for k in (0,65,70)}); print('BAD',[x for x in rs if x[1] and x[1]!='skip'][:30])
+print(len(rs),'programs;',sum(x[1]=='skip' for x in rs),'skipped; ended',{k:sum(x[2]==k for x in rs) for k in (0,65,70)}); wrong=[x for x in rs if x[1] and x[1]!='skip']; print('BAD',wrong[:30]); sys.exit(1 if wrong else 0)
