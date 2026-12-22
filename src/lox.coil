@@ -230,6 +230,41 @@
   (primitive/alloc-static i64))  ; DEBUG_STRESS_GC toggle
 (const GC_HEAP_GROW_FACTOR 2)
 
+; Small things of each size, by 16 bytes, come from a list of those given back, and that is filled
+; a piece of memory at a time: every one is as large as it says when it is freed.
+(const SMALL 512)
+(const PIECE 65536)
+(defstruct Free [(next (ptr Free))])
+(def small-lists (var-static (array (ptr Free) 33) (zeroed (array (ptr Free) 33))))
+(defn small-class :inline (Always) [(size i64)] (-> i64) (/ (+ size 15) 16))
+(defn small-list :inline (Always) [(class i64)] (-> (ptr (ptr Free))) (primitive/index (primitive/cast (ptr (ptr Free)) (load (field small-lists cell))) class))
+(defn system-memory [(size i64)] (-> (ptr i8))
+  (let [at (malloc size)] (if (= (primitive/cast i64 at) 0) (do (exit (: 1 i32)) at) at)))
+(defn fill-small! [(class i64)] (-> void)
+  (let [size (* class 16) all (/ PIECE size) at (system-memory (* all size)) list (small-list class)]
+    (for [k (range 0 all)]
+      (let [one (primitive/cast (ptr Free) (primitive/index at (* (- (- all 1) k) size)))]
+        (set! (.next one) (load list))
+        (store! list one)))))
+(defn take-small! :inline (Always) [(size i64)] (-> (ptr i8))
+  (let [list (small-list (small-class size))]
+    (when (= (primitive/cast i64 (load list)) 0) (fill-small! (small-class size)))
+    (let [one (load list)]
+      (store! list (.next one))
+      (primitive/cast (ptr i8) one))))
+(defn give-back! :inline (Always) [(at (ptr i8)) (size i64)] (-> void)
+  (if (> size SMALL)
+      (primitive/free at)
+      (when (!= (primitive/cast i64 at) 0)
+        (let [list (small-list (small-class size)) one (primitive/cast (ptr Free) at)]
+          (set! (.next one) (load list))
+          (store! list one)))))
+(defn resized [(at (ptr i8)) (old-size i64) (new-size i64)] (-> (ptr i8))
+  (if (and (> old-size SMALL) (> new-size SMALL))
+      (let [to (realloc at new-size)] (if (= (primitive/cast i64 to) 0) (do (exit (: 1 i32)) to) to))
+      (let [to (if (> new-size SMALL) (system-memory new-size) (take-small! new-size))]
+        (when (> old-size 0) (do (memcpy to at (min old-size new-size)) (give-back! at old-size)))
+        to)))
 ; clox reallocate(pointer, oldSize, newSize) — with GC trigger.
 (defn reallocate :inline (Always) [(pointer (ptr i8)) (old-size i64) (new-size i64)] (-> (ptr i8))
   (set! (.bytes-allocated (vm)) (+ (.bytes-allocated (vm)) (- new-size old-size)))
@@ -240,10 +275,9 @@
           (collect-garbage)
           0)
       0)
-  (if (= new-size 0)
-      (do (primitive/free pointer) (primitive/cast (ptr i8) 0))
-      (let [result (realloc pointer new-size)]
-        (if (= (primitive/cast i64 result) 0) (do (exit (: 1 i32)) result) result))))
+  (cond (= new-size 0) (do (when (> old-size 0) (give-back! pointer old-size)) (primitive/cast (ptr i8) 0))
+        (and (= old-size 0) (<= new-size SMALL)) (take-small! new-size)
+        :else (resized pointer old-size new-size)))
 
 (defn allocate-object :inline (Always) [(size i64) (otype i64)] (-> (ptr Obj))
   (let [object (primitive/cast (ptr Obj) (reallocate (primitive/cast (ptr i8) 0) 0 size))]

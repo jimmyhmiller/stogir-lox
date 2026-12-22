@@ -175,6 +175,7 @@
 (const WHERE 8)      ; and where that is
 (const STACK 9)      ; the VM's stack-top and open upvalues
 (const ENTRY 10)
+(const HEAP 11)      ; the free lists and what the collector goes by
 (defn load! [(b (ptr Build)) (from u32) (offset i64) (kind i64)] (-> u32)
   (let [v (cir/load-mem! (.f b) cop/T-I64 from offset 8 false)] (when (!= kind ANY) (cir/keeps! (.f b) v kind)) v))
 (defn load-half! [(b (ptr Build)) (from u32) (offset i64) (kind i64)] (-> u32)
@@ -664,6 +665,43 @@
     (for [i (range 0 count)] (store-to! b at (word! b (argument! b s count i)) (* 8 i) ANY))
     at))
 
+(defn ask-new! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (klass (ptr ObjClass))] (-> u32)
+  (tracked! b (runtime! b s pc (.new (get symbols)) [(address! b klass)])))
+;;; An instance of `klass` without fields: the first piece of its size that is free, unless there is none
+;;; or it is time to collect.
+(defn new! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (klass (ptr ObjClass))] (-> u32)
+  (let [f (.f b)
+        room (.room klass)
+        size (instance-size room)]
+    (if (or (> size SMALL) (!= (load (gc-stress-cell)) 0))
+        (ask-new! b s pc klass)
+        (let [slow (cold! b) some (block! b) on (block! b) done (block! b)
+              r (cir/new-var! f cop/T-I64)
+              list (address! b (small-list (small-class size)))
+              bytes (address! b (field (vm) bytes-allocated))
+              objects (address! b (field (vm) objects))
+              one (load! b list 0 HEAP)
+              more (op b cop/OP-ADD (load! b bytes 0 HEAP) (const! b size))]
+          (if! b (compare b cir/P-NE one (const! b 0)) some slow)
+          (at! b some)
+          (if! b (compare b cir/P-SGT more (load! b (address! b (field (vm) next-gc)) 0 HEAP)) slow on)
+          (at! b on)
+          (store-to! b list (load! b one 0 ANY) 0 HEAP)
+          (store-to! b bytes more 0 HEAP)
+          (store-to! b one (const! b OBJ_INSTANCE) 0 FIXED)
+          (store-to! b one (load! b objects 0 HEAP) (offset-of (field (none-of [Obj]) next)) HEAP)
+          (store-to! b objects one 0 HEAP)
+          (store-to! b one (const! b (p/cast i64 (.empty klass))) (at-shape) SHAPE)
+          (store-to! b one (op b cop/OP-ADD one (const! b (sizeof ObjInstance))) (at-values) VALUES)
+          (store-to! b one (const! b (| room (<< room 32))) (at-capacity) VALUES)
+          (cir/def-var! f r (tracked! b (op b cop/OP-OR one (const! b QNAN_SIGN))))
+          (br! b done)
+          (at! b slow)
+          (cir/def-var! f r (ask-new! b s pc klass))
+          (br! b done)
+          (at! b done)
+          (cir/use-var! f r)))))
+
 (defn call-op! [(b (ptr Build)) (s (ptr Scope)) (pc i64)] (-> void)
   (let [count (code-at (.f s) (+ pc 1))
         below (- (- (.height s) count) 1)
@@ -690,7 +728,7 @@
                 (let [klass (p/cast (ptr Obj) (.a site))]
                   (need! b s pc (compare b cir/P-EQ callee (const! b (VObj klass))))
                   (when (!= (.d site) 0) (need! b s pc (not-too-deep b s)))
-                  (let [made (tracked! b (runtime! b s pc (.new (get symbols)) [(address! b klass)]))]
+                  (let [made (new! b s pc (p/cast (ptr ObjClass) klass))]
                     (if (= (.d site) 0)
                         (word-val made)
                         (enter! b s pc below count (const! b (p/cast i64 (.d site))) made (.function (closure-of (p/cast i64 (.d site))))))))
