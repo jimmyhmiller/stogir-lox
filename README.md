@@ -12,6 +12,7 @@ Lox's own.
     coil build src/main.coil --release -o build/lox
     build/lox program.lox
     python3 tests/run.py build/lox          # the official 246 tests
+    python3 tests/fuzz.py CLOX 0 1000       # random programs against the C clox
 
 - `src/lox.coil`: scanner, bytecode compiler, objects and collector, as clox has them, but that an
   instance has a shape and an array of fields, and a global is a cell.
@@ -31,3 +32,19 @@ first code where something else turns up. Errors are first code's alone.
 For looking into it: `LOX_USES=n` (how much use is worth better code), `LOX_WAIT=1` (make it while the
 program waits), `LOX_SHOW=1` (write the CIR), `LOX_COUNTS=1` (how much was compiled and left), and
 `CLOX_GC_STRESS=1` (collect whenever anything is made).
+
+## Against clox
+
+Seconds on an Apple Silicon Mac, best of several, whole process; clox is the book's C, `clang -O3`.
+
+| `bench/programs` | clox | stogir-lox | times faster |
+|---|--:|--:|--:|
+| closures | 0.99 | 0.12 | 8.2 |
+| mandelbrot | 1.14 | 0.05 | 23 |
+| nbody | 1.22 | 0.05 | 24 |
+| queens | 0.60 | 0.04 | 14 |
+| shapes | 1.06 | 0.07 | 14 |
+| sort | 1.38 | 0.14 | 9.6 |
+| strings | 0.54 | 0.34 | 1.6 |
+
+`strings` is nearly all in the runtime: joining, hashing and finding equal ones.
